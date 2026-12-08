@@ -1,0 +1,5 @@
+run,best_train_avg20,final_train_avg20,eval_mean,eval_std
+ppo,795.6,703.0,787.1,138.6
+ppo_kl,840.7,786.9,703.7,186.8
+dqn,781.8,781.8,801.8,87.3
+dqn_double,769.2,723.0,750.5,149.5

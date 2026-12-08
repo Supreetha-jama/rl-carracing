@@ -1,0 +1,41 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sjammala-benchmark
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: benchmark
+          image: python:3.12-slim
+          env:
+            - name: SDL_VIDEODRIVER
+              value: dummy
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -e
+              apt-get update && apt-get install -y --no-install-recommends git swig build-essential
+              git clone https://github.com/Supreetha-jama/rl-carracing.git /code
+              cd /code
+              pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+              pip install --no-cache-dir "gymnasium[box2d]>=1.0" numpy matplotlib
+              python benchmark.py --steps 250000 --runs-dir /data/runs --device cpu
+          resources:
+            requests:
+              cpu: "32"
+              memory: 24Gi
+            limits:
+              cpu: "38"
+              memory: 28Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: sjammala-task9
