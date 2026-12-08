@@ -1,0 +1,4 @@
+.venv/
+__pycache__/
+runs/*/*.pt
+.DS_Store
