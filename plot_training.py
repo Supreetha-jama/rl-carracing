@@ -1,13 +1,5 @@
-"""
-Make training graphs from a run folder.
-
-    python plot_training.py runs/ppo_run1
-
-Writes into runs/ppo_run1/plots/:
-  episode_return.png   score per episode + rolling mean (main "is it learning" plot)
-  ppo_diagnostics.png  6 panel grid: return, value loss, policy loss,
-                       approx KL + clip fraction, entropy + action std, explained variance
-"""
+# Plots training results from a run folder.
+# Usage: python plot_training.py runs/ppo_run1
 import csv
 import os
 import sys

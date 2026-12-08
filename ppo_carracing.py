@@ -1,16 +1,6 @@
-"""
-PPO (Schulman et al., 2017, https://arxiv.org/abs/1707.06347) from scratch
-for Gymnasium CarRacing (continuous actions, pixel observations).
+# PPO (Schulman et al., 2017) on Gymnasium CarRacing-v3.
+# Usage: python ppo_carracing.py --run-name ppo_run1
 
-Everything RL-specific is written by hand here: the parallel env workers,
-frame preprocessing, the actor-critic CNN, GAE, reward normalization and the
-clipped surrogate update. Only gymnasium (the simulator) and PyTorch
-(autograd / layers / Adam) are used as libraries.
-
-Usage:
-    python ppo_carracing.py --total-timesteps 1000000 --run-name ppo_run1
-    python plot_training.py runs/ppo_run1
-"""
 import argparse
 import csv
 import json
@@ -28,9 +18,6 @@ import torch.optim as optim
 from torch.distributions import Normal
 
 
-# --------------------------------------------------------------------------
-# Arguments
-# --------------------------------------------------------------------------
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--env-id", default="CarRacing-v3")
@@ -73,15 +60,8 @@ def pick_device(name):
     return torch.device("cpu")
 
 
-# --------------------------------------------------------------------------
-# Environment: preprocessing wrapper + hand-written parallel workers
-# --------------------------------------------------------------------------
 class CarRacingWrapper(gym.Wrapper):
-    """96x96 RGB -> 84x84 grayscale, frame skip (action repeat), frame stack.
-
-    Also tracks the true episode score (sum of all raw rewards, every frame)
-    so the logged return is the standard CarRacing score (900+ = solved).
-    """
+    # Converts frames to 84x84 grayscale, repeats each action, and stacks frames.
 
     def __init__(self, env, skip=4, stack=4, neg_patience=50):
         super().__init__(env)
@@ -92,7 +72,7 @@ class CarRacingWrapper(gym.Wrapper):
     @staticmethod
     def process(frame):
         gray = frame[..., 0] * 0.299 + frame[..., 1] * 0.587 + frame[..., 2] * 0.114
-        # drop the bottom dashboard (rows 84..95) and center-crop width to 84
+        # remove the dashboard at the bottom
         return gray[:84, 6:90].astype(np.uint8)
 
     def reset(self, **kwargs):
@@ -114,7 +94,7 @@ class CarRacingWrapper(gym.Wrapper):
         self.ep_return += total
         self.frames.append(self.process(obs))
 
-        # early stop when the car is lost off-track (saves lots of sim time)
+        # end the episode if the car stays off the track
         self.neg_count = self.neg_count + 1 if total < 0 else 0
         if self.neg_patience and self.neg_count >= self.neg_patience:
             truncated = True
@@ -129,14 +109,12 @@ def make_env(env_id, skip, stack, neg_patience, render_mode=None):
     try:
         env = gym.make(env_id, continuous=True, render_mode=render_mode)
     except gym.error.Error:
-        # older gymnasium (<1.0) names it CarRacing-v2
         env = gym.make("CarRacing-v2", continuous=True, render_mode=render_mode)
     return CarRacingWrapper(env, skip, stack, neg_patience)
 
 
 def env_worker(remote, env_kwargs, seed):
-    """Runs one env in its own process. Auto-resets and returns the
-    final observation separately so truncated episodes can be bootstrapped."""
+    # Runs one environment in a separate process.
     env = make_env(**env_kwargs)
     obs, _ = env.reset(seed=seed)
     while True:
@@ -197,9 +175,6 @@ class ParallelEnvs:
             p.join(timeout=5)
 
 
-# --------------------------------------------------------------------------
-# Reward normalization (scale rewards by running std of discounted return)
-# --------------------------------------------------------------------------
 class RunningMeanStd:
     def __init__(self):
         self.mean, self.var, self.count = 0.0, 1.0, 1e-4
@@ -228,9 +203,6 @@ class RewardScaler:
         return float(np.sqrt(self.rms.var + 1e-8))
 
 
-# --------------------------------------------------------------------------
-# Actor-critic network (Nature-DQN CNN torso, Gaussian policy head)
-# --------------------------------------------------------------------------
 def layer_init(layer, std=np.sqrt(2), bias=0.0):
     nn.init.orthogonal_(layer.weight, std)
     nn.init.constant_(layer.bias, bias)
@@ -273,9 +245,6 @@ class Agent(nn.Module):
         return self.actor_mean(self.features(obs))
 
 
-# --------------------------------------------------------------------------
-# Training
-# --------------------------------------------------------------------------
 def main():
     args = parse_args()
     run_name = args.run_name or f"ppo_{args.env_id}_s{args.seed}_{int(time.time())}"
@@ -332,7 +301,7 @@ def main():
             if args.anneal_lr:
                 optimizer.param_groups[0]["lr"] = args.lr * (1.0 - (update - 1.0) / num_updates)
 
-            # ---------------- 1) collect a rollout with pi_old ----------------
+            # collect rollout
             for t in range(T):
                 global_step += N
                 obs_buf[t] = next_obs
@@ -341,14 +310,13 @@ def main():
                     action, logp, _, value = agent.get_action_and_value(next_obs)
                 act_buf[t], logp_buf[t], val_buf[t] = action, logp, value
 
-                # the Gaussian is unbounded; clip only what we send to the env
+                # clip actions to the valid range
                 env_action = np.clip(action.cpu().numpy(), low, high)
                 o, r, term, trunc, final_obs, eps = envs.step(env_action)
                 done = term | trunc
                 r_scaled = scaler(r, done)
 
-                # time-limit / early-stop truncation is not a real terminal:
-                # bootstrap with V(final obs) instead of treating it as 0
+                # bootstrap from the value estimate when an episode is cut off
                 for i in np.where(trunc & ~term)[0]:
                     with torch.no_grad():
                         fo = torch.as_tensor(final_obs[i], device=device).unsqueeze(0)
@@ -364,7 +332,7 @@ def main():
                         recent.append(ep["r"])
                         ep_w.writerow([global_step, frames_seen, round(ep["r"], 2), ep["l"]])
 
-            # ---------------- 2) GAE advantages (Schulman et al., 2015) ------
+            # compute advantages with GAE
             with torch.no_grad():
                 next_value = agent.get_value(next_obs)
                 adv = torch.zeros_like(rew_buf)
@@ -383,7 +351,7 @@ def main():
             b_logp, b_adv = logp_buf.reshape(-1), adv.reshape(-1)
             b_ret, b_val = returns.reshape(-1), val_buf.reshape(-1)
 
-            # ---------------- 3) K epochs of minibatch SGD on L^CLIP+VF+S -----
+            # PPO update
             clipfracs, kls = [], []
             for epoch in range(args.update_epochs):
                 perm = torch.randperm(batch_size, device=device)
@@ -391,7 +359,7 @@ def main():
                     mb = perm[s:s + minibatch_size]
                     _, new_logp, entropy, new_v = agent.get_action_and_value(b_obs[mb], b_act[mb])
                     logratio = new_logp - b_logp[mb]
-                    ratio = logratio.exp()  # r_t(theta)
+                    ratio = logratio.exp()
 
                     with torch.no_grad():
                         approx_kl = ((ratio - 1) - logratio).mean()
@@ -401,7 +369,7 @@ def main():
                     mb_adv = b_adv[mb]
                     mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
 
-                    # clipped surrogate (Eq. 7), written as a loss to minimize
+                    # clipped surrogate objective (Eq. 7)
                     pg1 = -mb_adv * ratio
                     pg2 = -mb_adv * torch.clamp(ratio, 1 - args.clip_coef, 1 + args.clip_coef)
                     pg_loss = torch.max(pg1, pg2).mean()
@@ -413,7 +381,7 @@ def main():
                         v_loss = 0.5 * ((new_v - b_ret[mb]) ** 2).mean()
 
                     ent = entropy.mean()
-                    loss = pg_loss - args.ent_coef * ent + args.vf_coef * v_loss  # Eq. 9
+                    loss = pg_loss - args.ent_coef * ent + args.vf_coef * v_loss
 
                     optimizer.zero_grad()
                     loss.backward()
@@ -423,7 +391,7 @@ def main():
                 if args.target_kl is not None and np.mean(kls[-args.num_minibatches:]) > args.target_kl:
                     break
 
-            # ---------------- 4) logging / checkpoints ------------------------
+            # logging and checkpoints
             y_pred, y_true = b_val.cpu().numpy(), b_ret.cpu().numpy()
             var_y = np.var(y_true)
             explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
