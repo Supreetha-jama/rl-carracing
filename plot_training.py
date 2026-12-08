@@ -1,5 +1,6 @@
-# Plots training results from a run folder.
+# Plots training results from one or more run folders (PPO or DQN).
 # Usage: python plot_training.py runs/ppo_run1
+#        python plot_training.py runs/dqn_run1 runs/dqn_tuned   (also saves a comparison)
 import csv
 import os
 import sys
@@ -9,7 +10,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-BLUE, ORANGE, GRAY = "#2a6fdb", "#e07b39", "#9aa0a6"
+BLUE, ORANGE, GRAY, GREEN = "#2a6fdb", "#e07b39", "#9aa0a6", "#3a9d5d"
+ACTION_COLORS = [GRAY, BLUE, "#7fa7ef", GREEN, ORANGE]
 
 
 def load(path):
@@ -64,12 +66,17 @@ def main(run_dir):
     out = os.path.join(run_dir, "plots")
     os.makedirs(out, exist_ok=True)
     x = up["global_step"]
+    name = os.path.basename(os.path.normpath(run_dir))
 
     fig, ax = plt.subplots(figsize=(8, 4.5))
     return_plot(ax, ep)
     fig.tight_layout()
     fig.savefig(os.path.join(out, "episode_return.png"), dpi=160)
     plt.close(fig)
+
+    if "epsilon" in up:
+        dqn_diagnostics(ep, up, x, name, out)
+        return
 
     fig, axs = plt.subplots(2, 3, figsize=(15, 8))
     return_plot(axs[0, 0], ep)
@@ -102,12 +109,72 @@ def main(run_dir):
     axs[1, 2].set_ylim(-1, 1.05)
     style(axs[1, 2], "Explained variance of value fn (1 = perfect)")
 
-    fig.suptitle(f"PPO on CarRacing: {os.path.basename(os.path.normpath(run_dir))}", fontsize=13)
+    fig.suptitle(f"PPO on CarRacing: {name}", fontsize=13)
     fig.tight_layout()
     fig.savefig(os.path.join(out, "ppo_diagnostics.png"), dpi=140)
     plt.close(fig)
     print(f"saved plots to {out}")
 
 
+def dqn_diagnostics(ep, up, x, name, out):
+    fig, axs = plt.subplots(2, 3, figsize=(15, 8))
+    return_plot(axs[0, 0], ep)
+
+    axs[0, 1].plot(x, up["loss"], color=BLUE)
+    style(axs[0, 1], "TD loss (Huber)")
+
+    axs[0, 2].plot(x, up["q_mean"], color=BLUE)
+    style(axs[0, 2], "Average predicted Q value")
+
+    axs[1, 0].plot(x, up["epsilon"], color=BLUE)
+    style(axs[1, 0], "Exploration rate (epsilon)")
+
+    cols = [c for c in up if c.startswith("act_")]
+    axs[1, 1].stackplot(x, *[up[c] for c in cols], labels=[c[4:] for c in cols],
+                        colors=ACTION_COLORS[:len(cols)], alpha=0.9)
+    axs[1, 1].set_ylim(0, 1)
+    axs[1, 1].legend(fontsize=8, frameon=False, loc="upper right")
+    style(axs[1, 1], "Policy: share of each action chosen", ylabel="fraction")
+
+    axs[1, 2].plot(ep["global_step"], rolling(ep["episode_frames"], 50), color=BLUE)
+    style(axs[1, 2], "Episode length, rolling mean (frames)")
+
+    fig.suptitle(f"DQN on CarRacing: {name}", fontsize=13)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, "dqn_diagnostics.png"), dpi=140)
+    plt.close(fig)
+    print(f"saved plots to {out}")
+
+
+def compare(run_dirs):
+    colors = [BLUE, ORANGE, GREEN, GRAY]
+    fig, axs = plt.subplots(1, 3, figsize=(16, 4.5))
+    for i, d in enumerate(run_dirs):
+        ep = load(os.path.join(d, "episodes.csv"))
+        up = load(os.path.join(d, "updates.csv"))
+        name = os.path.basename(os.path.normpath(d))
+        c = colors[i % len(colors)]
+        axs[0].plot(ep["global_step"], rolling(ep["episode_return"], 50), color=c, lw=2, label=name)
+        loss = up["loss"] if "loss" in up else up["value_loss"]
+        axs[1].plot(up["global_step"], loss, color=c, label=name)
+        if "q_mean" in up:
+            axs[2].plot(up["global_step"], up["q_mean"], color=c, label=name)
+    axs[0].axhline(900, color=GRAY, ls="--", lw=1, label="solved (900)")
+    style(axs[0], "Episode return, 50 episode rolling mean", ylabel="score")
+    style(axs[1], "Loss")
+    style(axs[2], "Average predicted Q value")
+    for ax in axs:
+        ax.legend(fontsize=8, frameon=False)
+    fig.tight_layout()
+    path = os.path.join(os.path.dirname(os.path.normpath(run_dirs[0])), "comparison.png")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"saved comparison to {path}")
+
+
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "runs/latest")
+    dirs = sys.argv[1:] or ["runs/latest"]
+    for d in dirs:
+        main(d)
+    if len(dirs) > 1:
+        compare(dirs)

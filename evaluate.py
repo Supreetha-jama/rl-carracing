@@ -1,14 +1,11 @@
-"""
-Evaluate a trained agent with the deterministic (mean) action.
-
-    python evaluate.py runs/ppo_run1/best.pt --episodes 10           # scores only
-    python evaluate.py runs/ppo_run1/best.pt --episodes 3 --render   # watch it drive
-"""
+# Evaluates a trained PPO or DQN agent using its greedy action.
+# Usage: python evaluate.py runs/dqn_run1/best.pt --episodes 10
 import argparse
 
 import numpy as np
 import torch
 
+from dqn_carracing import QNetwork
 from ppo_carracing import Agent, make_env, pick_device
 
 
@@ -21,13 +18,17 @@ def main():
     p.add_argument("--device", default="auto")
     a = p.parse_args()
 
-    ckpt = torch.load(a.checkpoint, map_location="cpu")
+    ckpt = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
     cfg = ckpt["args"]
+    is_dqn = ckpt.get("algo") == "dqn"
     device = pick_device(a.device)
-    # neg_patience=0: no early stopping, so the score is the full official episode
+    # no early stopping during evaluation
     env = make_env(cfg["env_id"], cfg["frame_skip"], cfg["frame_stack"], 0,
-                   render_mode="human" if a.render else None)
-    agent = Agent(cfg["frame_stack"], env.action_space.shape[0]).to(device)
+                   render_mode="human" if a.render else None, continuous=not is_dqn)
+    if is_dqn:
+        agent = QNetwork(cfg["frame_stack"], env.action_space.n, bool(cfg["dueling"])).to(device)
+    else:
+        agent = Agent(cfg["frame_stack"], env.action_space.shape[0]).to(device)
     agent.load_state_dict(ckpt["model"])
     agent.eval()
 
@@ -37,8 +38,12 @@ def main():
         done = False
         while not done:
             x = torch.as_tensor(obs, device=device).unsqueeze(0)
-            act = agent.act_deterministic(x)[0].cpu().numpy()
-            act = np.clip(act, env.action_space.low, env.action_space.high)
+            with torch.no_grad():
+                if is_dqn:
+                    act = int(agent(x).argmax(dim=1).item())
+                else:
+                    act = agent.act_deterministic(x)[0].cpu().numpy()
+                    act = np.clip(act, env.action_space.low, env.action_space.high)
             obs, _, term, trunc, info = env.step(act)
             done = term or trunc
         scores.append(info["episode"]["r"])
