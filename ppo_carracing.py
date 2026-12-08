@@ -45,6 +45,8 @@ def parse_args():
     p.add_argument("--neg-patience", type=int, default=50,
                    help="end episode after this many agent steps in a row with negative reward (0 = off)")
     p.add_argument("--run-name", default=None)
+    p.add_argument("--runs-dir", default="runs")
+    p.add_argument("--threads", type=int, default=0, help="torch CPU threads (0 = default)")
     p.add_argument("--device", default="auto", help="auto | cpu | cuda | mps")
     p.add_argument("--save-every", type=int, default=25, help="checkpoint every N updates")
     return p.parse_args()
@@ -105,11 +107,11 @@ class CarRacingWrapper(gym.Wrapper):
         return np.stack(self.frames), total, terminated, truncated, info
 
 
-def make_env(env_id, skip, stack, neg_patience, render_mode=None):
+def make_env(env_id, skip, stack, neg_patience, render_mode=None, continuous=True):
     try:
-        env = gym.make(env_id, continuous=True, render_mode=render_mode)
+        env = gym.make(env_id, continuous=continuous, render_mode=render_mode)
     except gym.error.Error:
-        env = gym.make("CarRacing-v2", continuous=True, render_mode=render_mode)
+        env = gym.make("CarRacing-v2", continuous=continuous, render_mode=render_mode)
     return CarRacingWrapper(env, skip, stack, neg_patience)
 
 
@@ -146,10 +148,13 @@ class ParallelEnvs:
             self.remotes.append(parent)
             self.procs.append(p)
         probe = make_env(**env_kwargs)
-        self.action_low = probe.action_space.low
-        self.action_high = probe.action_space.high
+        space = probe.action_space
+        if isinstance(space, gym.spaces.Discrete):
+            self.n_actions = int(space.n)
+        else:
+            self.action_low, self.action_high = space.low, space.high
+            self.act_dim = space.shape[0]
         self.obs_shape = probe.observation_space.shape
-        self.act_dim = probe.action_space.shape[0]
         probe.close()
 
     def initial_obs(self):
@@ -248,7 +253,7 @@ class Agent(nn.Module):
 def main():
     args = parse_args()
     run_name = args.run_name or f"ppo_{args.env_id}_s{args.seed}_{int(time.time())}"
-    run_dir = os.path.join("runs", run_name)
+    run_dir = os.path.join(args.runs_dir, run_name)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "config.json"), "w") as f:
         json.dump(vars(args), f, indent=2)
@@ -256,6 +261,8 @@ def main():
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if args.threads:
+        torch.set_num_threads(args.threads)
     device = pick_device(args.device)
     print(f"device: {device} | run dir: {run_dir}")
 
